@@ -55,19 +55,13 @@ jobs:
           docker build -t logixpay-api:${{ github.sha }} backend
           docker build -t logixportal:${{ github.sha }} frontend
       - name: Trivy backend (CRITICAL bloquea)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: logixpay-api:${{ github.sha }}
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: '1'
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.0 \
+            image --severity CRITICAL --ignore-unfixed --exit-code 1 logixpay-api:${{ github.sha }}
       - name: Trivy frontend (CRITICAL bloquea)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: logixportal:${{ github.sha }}
-          severity: CRITICAL
-          ignore-unfixed: true
-          exit-code: '1'
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.0 \
+            image --severity CRITICAL --ignore-unfixed --exit-code 1 logixportal:${{ github.sha }}
 
   deploy:
     name: Despliegue en AWS (CloudFormation)
