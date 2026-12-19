@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LogixPortal | FinLogix Austral</title>
+<style>
+  :root{
+    --paper:#eef2f4; --ink:#14212b; --steel:#5b6b78; --line:#cfd8de;
+    --route:#0f7b6c; --alert:#b3261e; --card:#ffffff;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);
+       font:16px/1.5 "Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+  header{background:var(--ink);color:#fff;padding:28px 24px 22px;border-bottom:6px solid var(--route)}
+  header h1{margin:0;font-size:1.6rem;letter-spacing:.2px}
+  header p{margin:4px 0 0;color:#b9c6cf;max-width:60ch}
+  main{max-width:880px;margin:0 auto;padding:24px;display:grid;gap:20px}
+  section{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--route);padding:18px 20px}
+  h2{margin:0 0 10px;font-size:1.05rem}
+  label{display:block;font-size:.9rem;color:var(--steel);margin-top:8px}
+  input{width:100%;max-width:320px;padding:8px 10px;border:1px solid var(--line);font:inherit;background:#fff}
+  button{margin-top:12px;padding:9px 16px;border:0;background:var(--ink);color:#fff;font:inherit;cursor:pointer}
+  button:hover{background:var(--route)}
+  button:focus-visible,input:focus-visible{outline:3px solid var(--route);outline-offset:2px}
+  .pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.85rem;background:#e3ecef;color:var(--steel)}
+  .pill.ok{background:#d6efe9;color:#0a5a4e}.pill.bad{background:#f7dcda;color:var(--alert)}
+  table{width:100%;border-collapse:collapse;font-size:.92rem}
+  th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line)}
+  th{color:var(--steel);font-weight:600}
+  .err{color:var(--alert);margin:8px 0 0;min-height:1.2em}
+  .overflow{overflow-x:auto}
+</style>
+</head>
+<body>
+<header>
+  <h1>LogixPortal</h1>
+  <p>Liquidaciones y trazabilidad de carga para transportistas y clientes de FinLogix Austral SpA.</p>
+</header>
+<main>
+  <section aria-labelledby="h-estado">
+    <h2 id="h-estado">Estado del servicio</h2>
+    <p>API de liquidación: <span id="estado" class="pill">consultando…</span></p>
+  </section>
+
+  <section aria-labelledby="h-login">
+    <h2 id="h-login">Ingresar</h2>
+    <label for="usuario">Usuario</label>
+    <input id="usuario" autocomplete="username">
+    <label for="clave">Contraseña</label>
+    <input id="clave" type="password" autocomplete="current-password">
+    <div><button id="btn-login" type="button">Ingresar</button></div>
+    <p id="login-msg" class="err" role="alert"></p>
+  </section>
+
+  <section aria-labelledby="h-liq">
+    <h2 id="h-liq">Liquidaciones</h2>
+    <div class="overflow">
+      <table>
+        <thead><tr><th>N°</th><th>Guía de despacho</th><th>Transportista</th><th>Monto (CLP)</th><th>Estado</th></tr></thead>
+        <tbody id="filas"><tr><td colspan="5">Ingresa para ver tus liquidaciones.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<script>
+  var token = null;
+  var estado = document.getElementById("estado");
+  var msg = document.getElementById("login-msg");
+  var filas = document.getElementById("filas");
+
+  fetch("/health").then(function(r){ return r.json(); }).then(function(d){
+    estado.textContent = d.status === "ok" ? "operativa" : "con problemas";
+    estado.className = "pill " + (d.status === "ok" ? "ok" : "bad");
+  }).catch(function(){ estado.textContent = "sin respuesta"; estado.className = "pill bad"; });
+
+  function celda(texto){ var td = document.createElement("td"); td.textContent = texto; return td; }
+
+  function cargarLiquidaciones(){
+    fetch("/api/v1/liquidaciones", { headers: { Authorization: "Bearer " + token } })
+      .then(function(r){ if(!r.ok){ throw new Error("HTTP " + r.status); } return r.json(); })
+      .then(function(d){
+        filas.textContent = "";
+        d.data.forEach(function(l){
+          var tr = document.createElement("tr");
+          [l.id, l.guia, l.transportista, l.monto_clp.toLocaleString("es-CL"), l.estado].forEach(function(v){ tr.appendChild(celda(v)); });
+          filas.appendChild(tr);
+        });
+      })
+      .catch(function(e){ msg.textContent = "No se pudo cargar: " + e.message; });
+  }
+
+  document.getElementById("btn-login").addEventListener("click", function(){
+    msg.textContent = "";
+    fetch("/api/v1/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: document.getElementById("usuario").value, password: document.getElementById("clave").value })
+    }).then(function(r){
+      if(!r.ok){ throw new Error("Usuario o contraseña incorrectos."); }
+      return r.json();
+    }).then(function(d){ token = d.access_token; cargarLiquidaciones(); })
+      .catch(function(e){ msg.textContent = e.message; });
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,552 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  FinLogix Austral SpA - Plataforma LogixPortal + LogixPay-API en AWS.
+  VPC Multi-AZ, ALB, 2 nodos (1 por AZ) con contenedores Docker, Secrets Manager,
+  S3 cifrado/versionado y CloudTrail. Desplegado por pipeline DevSecOps.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: finlogix
+    AllowedPattern: '^[a-z0-9-]{3,20}$'
+  RepoUrl:
+    Type: String
+    Default: https://github.com/jeanpierresk1/finlogix-devsecops.git
+    Description: Repositorio publico desde el que los nodos construyen las imagenes.
+  RepoBranch:
+    Type: String
+    Default: main
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+  LatestAmiId:
+    Type: 'AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>'
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  UseLabRole:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      false = crea rol IAM propio de minimo privilegio. true = usa LabInstanceProfile
+      (solo si AWS Academy no permite crear roles IAM).
+  EnableTrail:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+
+Conditions:
+  UseExistingLabRole: !Equals [!Ref UseLabRole, 'true']
+  CreateOwnRole: !Equals [!Ref UseLabRole, 'false']
+  CreateTrail: !Equals [!Ref EnableTrail, 'true']
+
+Resources:
+  # ------------------------------------------------------------------ RED
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-vpc'}
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-igw'}
+
+  IgwAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-subnet-a'}
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-subnet-b'}
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-rt'}
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttachment
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref RouteTable
+
+  SubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref RouteTable
+
+  # ------------------------------------------------- SECURITY GROUPS (encadenados)
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_260
+            comment: "ALB publico por diseno: debe aceptar HTTP desde Internet; los nodos no son alcanzables directamente."
+    Properties:
+      GroupDescription: ALB publico - solo HTTP entrante, salida solo hacia los nodos
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP publico hacia el ALB}
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 8080, ToPort: 8080, DestinationSecurityGroupId: !Ref AppSecurityGroup, Description: ALB hacia Frontend}
+        - {IpProtocol: tcp, FromPort: 5000, ToPort: 5000, DestinationSecurityGroupId: !Ref AppSecurityGroup, Description: ALB hacia Backend}
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-alb-sg'}
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Nodos de aplicacion - solo aceptan trafico desde el SG del ALB
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: 'HTTPS saliente: paquetes, git, Secrets Manager y S3'}
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-app-sg'}
+
+  AppIngressFrontend:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AppSecurityGroup
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Description: Frontend solo desde el ALB
+
+  AppIngressBackend:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref AppSecurityGroup
+      IpProtocol: tcp
+      FromPort: 5000
+      ToPort: 5000
+      SourceSecurityGroupId: !Ref AlbSecurityGroup
+      Description: Backend solo desde el ALB
+
+  # ------------------------------------------------------ SECRETOS (Secrets Manager)
+  AdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_149
+            comment: "Se usa la llave administrada aws/secretsmanager (cifrado en reposo); CMK propia queda como mejora."
+    Properties:
+      Description: Credenciales del usuario de la API (generadas, nunca en el codigo)
+      GenerateSecretString:
+        SecretStringTemplate: '{"admin_user":"admin"}'
+        GenerateStringKey: admin_password
+        PasswordLength: 24
+        ExcludePunctuation: true
+
+  JwtSecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_149
+            comment: "Se usa la llave administrada aws/secretsmanager (cifrado en reposo); CMK propia queda como mejora."
+    Properties:
+      Description: Llave de firma de tokens JWT (generada, nunca en el codigo)
+      GenerateSecretString:
+        PasswordLength: 48
+        ExcludePunctuation: true
+
+  # ----------------------------------------------------------- S3 (respaldos/artefactos)
+  ArtifactsBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: "Bucket de respaldos con trazabilidad via CloudTrail; access logging S3 queda como mejora."
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  ArtifactsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ArtifactsBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt ArtifactsBucket.Arn
+              - !Sub '${ArtifactsBucket.Arn}/*'
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+
+  # ------------------------------------------------------------------ IAM (minimo privilegio)
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Condition: CreateOwnRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: finlogix-app-least-privilege
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadOnlyTheAppSecrets
+                Effect: Allow
+                Action: 'secretsmanager:GetSecretValue'
+                Resource:
+                  - !Ref AdminSecret
+                  - !Ref JwtSecret
+              - Sid: WriteToArtifactsBucketOnly
+                Effect: Allow
+                Action:
+                  - 's3:PutObject'
+                  - 's3:GetObject'
+                Resource: !Sub '${ArtifactsBucket.Arn}/*'
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: CreateOwnRole
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ------------------------------------------------------------------ COMPUTO (1 nodo por AZ)
+  AppNodeA:
+    Type: AWS::EC2::Instance
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_88
+            comment: "Sin NAT Gateway por limite de creditos AWS Academy; el SG solo admite trafico desde el SG del ALB."
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !If [UseExistingLabRole, LabInstanceProfile, !Ref InstanceProfile]
+      Monitoring: true
+      EbsOptimized: true
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpEndpoint: enabled
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref SubnetA
+          GroupSet: [!Ref AppSecurityGroup]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y docker git jq
+          systemctl enable --now docker
+          git clone --depth 1 --branch ${RepoBranch} ${RepoUrl} /opt/app
+          ADMIN=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${AdminSecret} --query SecretString --output text)
+          JWT=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${JwtSecret} --query SecretString --output text)
+          (
+            umask 077
+            {
+              echo "ADMIN_USER=$(echo "$ADMIN" | jq -r .admin_user)"
+              echo "ADMIN_PASSWORD=$(echo "$ADMIN" | jq -r .admin_password)"
+              echo "JWT_SECRET=$JWT"
+            } > /opt/api.env
+          )
+          docker build -t logixpay-api /opt/app/backend
+          docker build -t logixportal /opt/app/frontend
+          docker run -d --name api --restart unless-stopped --env-file /opt/api.env \
+            -p 5000:5000 --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges logixpay-api
+          docker run -d --name portal --restart unless-stopped \
+            -p 8080:8080 --cap-drop ALL --security-opt no-new-privileges logixportal
+          rm -f /opt/api.env
+          echo "nodo listo $(hostname) $(date -u +%FT%TZ) repo=${RepoUrl}" | aws s3 cp - s3://${ArtifactsBucket}/deploy/$(hostname).txt --region ${AWS::Region}
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-node-a'}
+
+  AppNodeB:
+    Type: AWS::EC2::Instance
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_88
+            comment: "Sin NAT Gateway por limite de creditos AWS Academy; el SG solo admite trafico desde el SG del ALB."
+    DependsOn: DefaultRoute
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !If [UseExistingLabRole, LabInstanceProfile, !Ref InstanceProfile]
+      Monitoring: true
+      EbsOptimized: true
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+        HttpEndpoint: enabled
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          SubnetId: !Ref SubnetB
+          GroupSet: [!Ref AppSecurityGroup]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          dnf install -y docker git jq
+          systemctl enable --now docker
+          git clone --depth 1 --branch ${RepoBranch} ${RepoUrl} /opt/app
+          ADMIN=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${AdminSecret} --query SecretString --output text)
+          JWT=$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${JwtSecret} --query SecretString --output text)
+          (
+            umask 077
+            {
+              echo "ADMIN_USER=$(echo "$ADMIN" | jq -r .admin_user)"
+              echo "ADMIN_PASSWORD=$(echo "$ADMIN" | jq -r .admin_password)"
+              echo "JWT_SECRET=$JWT"
+            } > /opt/api.env
+          )
+          docker build -t logixpay-api /opt/app/backend
+          docker build -t logixportal /opt/app/frontend
+          docker run -d --name api --restart unless-stopped --env-file /opt/api.env \
+            -p 5000:5000 --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges logixpay-api
+          docker run -d --name portal --restart unless-stopped \
+            -p 8080:8080 --cap-drop ALL --security-opt no-new-privileges logixportal
+          rm -f /opt/api.env
+          echo "nodo listo $(hostname) $(date -u +%FT%TZ) repo=${RepoUrl}" | aws s3 cp - s3://${ArtifactsBucket}/deploy/$(hostname).txt --region ${AWS::Region}
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-node-b'}
+
+  # ------------------------------------------------------------ BALANCEADOR (ALB)
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_91
+            comment: "Access logs del ALB quedan como mejora; la auditoria de API se cubre con CloudTrail."
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref SubnetA, !Ref SubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      LoadBalancerAttributes:
+        - {Key: routing.http.drop_invalid_header_fields.enabled, Value: 'true'}
+      Tags:
+        - {Key: Name, Value: !Sub '${ProjectName}-alb'}
+
+  FrontendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8080
+      TargetType: instance
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+      Targets:
+        - {Id: !Ref AppNodeA, Port: 8080}
+        - {Id: !Ref AppNodeB, Port: 8080}
+
+  BackendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 5000
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - {Key: deregistration_delay.timeout_seconds, Value: '30'}
+      Targets:
+        - {Id: !Ref AppNodeA, Port: 5000}
+        - {Id: !Ref AppNodeB, Port: 5000}
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_2
+            comment: "Sin dominio propio no hay certificado ACM en el laboratorio; HTTPS queda como riesgo residual y mejora."
+          - id: CKV_AWS_103
+            comment: "Listener HTTP por la misma razon; con HTTPS se exigiria TLS 1.2 o superior."
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref FrontendTargetGroup
+
+  BackendListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref HttpListener
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig:
+            Values: ['/api/*', '/health']
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargetGroup
+
+  # ------------------------------------------------------------ AUDITORIA (CloudTrail)
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_18
+            comment: "Bucket de logs de auditoria; access logging propio queda como mejora."
+    Condition: CreateTrail
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateTrail
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: 's3:GetBucketAcl'
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals:
+                'aws:SourceArn': !Sub 'arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail'
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: {Service: cloudtrail.amazonaws.com}
+            Action: 's3:PutObject'
+            Resource: !Sub '${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+                'aws:SourceArn': !Sub 'arn:aws:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt TrailBucket.Arn
+              - !Sub '${TrailBucket.Arn}/*'
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Metadata:
+      checkov:
+        skip:
+          - id: CKV_AWS_35
+            comment: "Cifrado SSE-S3 en el bucket de logs; CMK KMS queda como mejora."
+    Condition: CreateTrail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub '${ProjectName}-trail'
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+
+Outputs:
+  AlbDnsName:
+    Description: DNS publico del ALB (probar / , /health y /api/v1/liquidaciones)
+    Value: !GetAtt LoadBalancer.DNSName
+  AlbUrl:
+    Value: !Sub 'http://${LoadBalancer.DNSName}'
+  VpcId:
+    Value: !Ref Vpc
+  NodeAId:
+    Value: !Ref AppNodeA
+  NodeBId:
+    Value: !Ref AppNodeB
+  ArtifactsBucketName:
+    Value: !Ref ArtifactsBucket
+  AdminSecretArn:
+    Description: Secreto con usuario y clave de la API (ver en Secrets Manager)
+    Value: !Ref AdminSecret
+  TrailName:
+    Condition: CreateTrail
+    Value: !Ref Trail
