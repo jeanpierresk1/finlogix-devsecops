@@ -1,0 +1,104 @@
+name: DevSecOps FinLogix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  STACK_NAME: finlogix
+
+jobs:
+  gate-1-gitleaks:
+    name: Gate 1 - Gitleaks (secretos)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  gate-2-iac:
+    name: Gate 2 - cfn-lint y Checkov (CloudFormation)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: cfn-lint
+        run: |
+          pip install cfn-lint
+          cfn-lint infra/template.yaml
+      - name: Checkov
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra
+          framework: cloudformation
+          soft_fail: false
+
+  gate-3-trivy:
+    name: Gate 3 - Trivy (imagenes Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir imagenes
+        run: |
+          docker build -t logixpay-api:${{ github.sha }} backend
+          docker build -t logixportal:${{ github.sha }} frontend
+      - name: Trivy backend (CRITICAL bloquea)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: logixpay-api:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Trivy frontend (CRITICAL bloquea)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: logixportal:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  deploy:
+    name: Despliegue en AWS (CloudFormation)
+    needs: [gate-1-gitleaks, gate-2-iac, gate-3-trivy]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Limpiar stack fallido previo
+        run: |
+          STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE)
+          echo "Estado previo: $STATUS"
+          if [ "$STATUS" = "ROLLBACK_COMPLETE" ]; then
+            aws cloudformation delete-stack --stack-name "$STACK_NAME"
+            aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"
+          fi
+      - name: Desplegar plantilla
+        run: |
+          aws cloudformation deploy \
+            --stack-name "$STACK_NAME" \
+            --template-file infra/template.yaml \
+            --capabilities CAPABILITY_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides UseLabRole=${{ vars.USE_LAB_ROLE || 'false' }}
+      - name: Mostrar salidas del stack
+        run: |
+          aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+            --query 'Stacks[0].{Estado:StackStatus,Salidas:Outputs}' --output json
